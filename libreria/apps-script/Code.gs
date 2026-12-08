@@ -14,7 +14,7 @@
  */
 
 const APP_URL = 'https://filmauri.github.io/libreria/';
-const VERSION = 1;
+const VERSION = 2;
 
 const SPEC = {
   books: {name: 'Libri', cols: [
@@ -408,7 +408,7 @@ function removeName_(ss, spec, name) {
 function lookupIsbn_(isbn) {
   if (!isbn) return null;
   const cache = CacheService.getScriptCache();
-  const hit = cache.get('isbn:' + isbn);
+  const hit = cache.get('isbn2:' + isbn);
   if (hit) return JSON.parse(hit) || null;
   let meta = sbn_(isbn);
   const ol = openLibrary_(isbn);
@@ -418,12 +418,11 @@ function lookupIsbn_(isbn) {
   if (!meta || !meta.pages) g = googleBooks_(isbn);
   if (!meta && g) meta = g;
   else if (meta && g) Object.keys(g).forEach(function (k) { if (!meta[k] && g[k]) meta[k] = g[k]; });
-  if (!meta || !meta.title) { cache.put('isbn:' + isbn, 'null', 3600); return null; }
+  if (!meta || !meta.title) { cache.put('isbn2:' + isbn, 'null', 3600); return null; }
   if (!meta.lang) meta.lang = langFromIsbn_(isbn);
-  meta.cover = coverFor_(isbn, [ol && ol.cover, g && g.cover, meta.coverHint]);
-  delete meta.coverHint;
+  meta.cover = coverFor_(isbn, [ol && ol.cover, g && g.cover]);
   meta.isbn = isbn;
-  cache.put('isbn:' + isbn, JSON.stringify(meta), 21600);
+  cache.put('isbn2:' + isbn, JSON.stringify(meta), 21600);
   return meta;
 }
 
@@ -459,7 +458,7 @@ function sbn_(isbn) {
   return {
     title: cap_(title), subtitle: subtitle, author: best.autorePrincipale ? flipNames_(best.autorePrincipale) : resp,
     publisher: publisher, year: years.length ? String(Math.min.apply(null, years)) : '', lang: lang,
-    subjects: subjects.map(cap_).join(', '), coverHint: best.copertina ? String(best.copertina).replace('http://', 'https://').replace('/small/', '/large/') : '',
+    subjects: subjects.map(cap_).join(', '),
   };
 }
 
@@ -492,14 +491,52 @@ function googleBooks_(isbn) {
 
 function coverFor_(isbn, extra) {
   const urls = ['https://covers.openlibrary.org/b/isbn/' + isbn + '-L.jpg?default=false'].concat(extra.filter(String));
+  const ten = isbn10_(isbn);
+  if (ten) urls.push('https://images-na.ssl-images-amazon.com/images/P/' + ten + '.01.LZZZZZZZ.jpg');
+  const google = 'https://books.google.com/books/content?vid=ISBN' + isbn + '&printsec=frontcover&img=1&zoom=1&fife=w600';
+  urls.push(google);
   for (let i = 0; i < urls.length; i++) {
     try {
       const r = UrlFetchApp.fetch(urls[i], {muteHttpExceptions: true, followRedirects: true});
       const type = String(r.getHeaders()['Content-Type'] || r.getHeaders()['content-type'] || '');
-      if (r.getResponseCode() === 200 && type.indexOf('image') === 0 && r.getContent().length > 1500) return urls[i];
+      if (r.getResponseCode() !== 200 || type.indexOf('image') !== 0) continue;
+      const bytes = r.getContent();
+      if (bytes.length < 1500) continue; // Amazon risponde con una gif 1×1 quando non ha la copertina
+      if (urls[i] === google) {
+        // senza copertina Google manda il disegno "immagine non disponibile", più largo di una copertina vera
+        const size = imgSize_(bytes);
+        if (!size || size.h < size.w * 1.33) continue;
+      }
+      return urls[i];
     } catch (e) { /* prova il successivo */ }
   }
   return '';
+}
+
+function imgSize_(b) {
+  const u = function (i) { return b[i] & 255; };
+  if (b.length > 24 && u(0) === 0x89 && u(1) === 0x50) return {w: u(16) * 16777216 + (u(17) << 16) + (u(18) << 8) + u(19), h: u(20) * 16777216 + (u(21) << 16) + (u(22) << 8) + u(23)};
+  if (b.length > 10 && u(0) === 0x47 && u(1) === 0x49) return {w: u(6) + (u(7) << 8), h: u(8) + (u(9) << 8)};
+  if (u(0) === 0xFF && u(1) === 0xD8) {
+    let i = 2;
+    while (i + 8 < b.length) {
+      if (u(i) !== 0xFF) { i++; continue; }
+      const m = u(i + 1);
+      if (m === 0xFF) { i++; continue; }
+      if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) return {h: (u(i + 5) << 8) + u(i + 6), w: (u(i + 7) << 8) + u(i + 8)};
+      if (m === 0x01 || (m >= 0xD0 && m <= 0xD9)) { i += 2; continue; }
+      i += 2 + (u(i + 2) << 8) + u(i + 3);
+    }
+  }
+  return null;
+}
+
+function isbn10_(isbn) {
+  if (!/^978\d{10}$/.test(isbn)) return '';
+  const c = isbn.slice(3, 12);
+  let s = 0; for (let i = 0; i < 9; i++) s += (10 - i) * +c[i];
+  const d = (11 - s % 11) % 11;
+  return c + (d === 10 ? 'X' : String(d));
 }
 
 /* ---------------- utilità ---------------- */
