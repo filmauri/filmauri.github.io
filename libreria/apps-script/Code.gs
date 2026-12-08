@@ -14,7 +14,7 @@
  */
 
 const APP_URL = 'https://filmauri.github.io/libreria/';
-const VERSION = 2;
+const VERSION = 3;
 
 const SPEC = {
   books: {name: 'Libri', cols: [
@@ -408,7 +408,7 @@ function removeName_(ss, spec, name) {
 function lookupIsbn_(isbn) {
   if (!isbn) return null;
   const cache = CacheService.getScriptCache();
-  const hit = cache.get('isbn2:' + isbn);
+  const hit = cache.get('isbn3:' + isbn);
   if (hit) return JSON.parse(hit) || null;
   let meta = sbn_(isbn);
   const ol = openLibrary_(isbn);
@@ -418,11 +418,11 @@ function lookupIsbn_(isbn) {
   if (!meta || !meta.pages) g = googleBooks_(isbn);
   if (!meta && g) meta = g;
   else if (meta && g) Object.keys(g).forEach(function (k) { if (!meta[k] && g[k]) meta[k] = g[k]; });
-  if (!meta || !meta.title) { cache.put('isbn2:' + isbn, 'null', 3600); return null; }
+  if (!meta || !meta.title) { cache.put('isbn3:' + isbn, 'null', 3600); return null; }
   if (!meta.lang) meta.lang = langFromIsbn_(isbn);
   meta.cover = coverFor_(isbn, [ol && ol.cover, g && g.cover]);
   meta.isbn = isbn;
-  cache.put('isbn2:' + isbn, JSON.stringify(meta), 21600);
+  cache.put('isbn3:' + isbn, JSON.stringify(meta), 21600);
   return meta;
 }
 
@@ -439,7 +439,8 @@ function sbn_(isbn) {
   const recs = d && d.briefRecords;
   if (!recs || !recs.length) return null;
   const best = recs.filter(function (r) { return r.autorePrincipale && r.titolo; })[0] || recs[0];
-  const full = String(best.titolo || '').replace(/^['"]+/, '').replace(/\s+/g, ' ').trim();
+  // SBN scrive gli articoli elisi con uno spazio ("L' ombra"): lo togliamo
+  const full = String(best.titolo || '').replace(/^['"]+/, '').replace(/\s+/g, ' ').replace(/(^|[\s(])([A-Za-zÀ-ÿ]{1,5})['’] (?=[A-Za-zÀ-ÿ])/g, "$1$2'").trim();
   if (!full) return null;
   const parts = full.split(' / ');
   let title = parts[0].trim(), subtitle = '';
