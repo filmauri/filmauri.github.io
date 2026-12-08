@@ -188,6 +188,7 @@ async function act(action, payload, okMsg) {
   } catch (e) {
     console.error(e);
     toast(navigator.onLine === false ? 'Sei offline: riprova quando torna la connessione' : (e.message || 'Operazione non riuscita'), 4200);
+    if (/non risponde/.test(e.message || '')) refresh(true); // la modifica può essere arrivata lo stesso: rileggo il foglio
     throw e;
   }
 }
