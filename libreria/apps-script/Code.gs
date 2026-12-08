@@ -14,7 +14,7 @@
  */
 
 const APP_URL = 'https://filmauri.github.io/libreria/';
-const VERSION = 3;
+const VERSION = 4;
 
 const SPEC = {
   books: {name: 'Libri', cols: [
@@ -403,26 +403,43 @@ function removeName_(ss, spec, name) {
   return t.rows.map(function (x) { return str_(x.obj.name); }).filter(function (x) { return x !== str_(name); });
 }
 
-/* ---------------- ricerca ISBN: SBN → Open Library → Google Books ---------------- */
+/* ---------------- ricerca ISBN: SBN, Open Library e Google Books in parallelo ---------------- */
+// Le copertine le cerca l'app nel browser (immagini di Open Library, Amazon, Google Books):
+// qui si usano solo quelle che i cataloghi indicano già, così la ricerca non resta appesa a un sito lento.
 
 function lookupIsbn_(isbn) {
   if (!isbn) return null;
   const cache = CacheService.getScriptCache();
-  const hit = cache.get('isbn3:' + isbn);
+  const hit = cache.get('isbn4:' + isbn);
   if (hit) return JSON.parse(hit) || null;
-  let meta = sbn_(isbn);
-  const ol = openLibrary_(isbn);
-  if (!meta && ol) meta = ol;
-  else if (meta && ol) Object.keys(ol).forEach(function (k) { if (!meta[k] && ol[k]) meta[k] = ol[k]; });
-  let g = null;
-  if (!meta || !meta.pages) g = googleBooks_(isbn);
-  if (!meta && g) meta = g;
-  else if (meta && g) Object.keys(g).forEach(function (k) { if (!meta[k] && g[k]) meta[k] = g[k]; });
-  if (!meta || !meta.title) { cache.put('isbn3:' + isbn, 'null', 3600); return null; }
+  const key = PropertiesService.getScriptProperties().getProperty('GOOGLE_BOOKS_API_KEY');
+  const urls = [
+    'https://opac.sbn.it/opacmobilegw/search.json?isbn=' + isbn,
+    'https://openlibrary.org/api/books?bibkeys=ISBN:' + isbn + '&format=json&jscmd=data',
+    'https://www.googleapis.com/books/v1/volumes?q=isbn:' + isbn + (key ? '&key=' + encodeURIComponent(key) : ''),
+  ];
+  const t0 = Date.now();
+  let data;
+  try {
+    data = UrlFetchApp.fetchAll(urls.map(function (u) { return {url: u, muteHttpExceptions: true, headers: {Accept: 'application/json'}}; }))
+      .map(function (r) { try { return r.getResponseCode() === 200 ? JSON.parse(r.getContentText()) : null; } catch (e) { return null; } });
+  } catch (e) {
+    console.warn('Richieste in parallelo fallite (' + e + '), riprovo una alla volta');
+    data = urls.map(fetchJson_);
+  }
+  console.log('Ricerca ' + isbn + ': ' + (Date.now() - t0) + ' ms');
+  let meta = sbn_(data[0]);
+  const ol = openLibrary_(data[1], isbn), g = googleBooks_(data[2], isbn);
+  [ol, g].forEach(function (src) {
+    if (!src) return;
+    if (!meta) { meta = src; return; }
+    Object.keys(src).forEach(function (k) { if (!meta[k] && src[k]) meta[k] = src[k]; });
+  });
+  if (!meta || !meta.title) { cache.put('isbn4:' + isbn, 'null', 3600); return null; }
   if (!meta.lang) meta.lang = langFromIsbn_(isbn);
-  meta.cover = coverFor_(isbn, [ol && ol.cover, g && g.cover]);
+  meta.cover = (ol && ol.cover) || (g && g.cover) || '';
   meta.isbn = isbn;
-  cache.put('isbn3:' + isbn, JSON.stringify(meta), 21600);
+  cache.put('isbn4:' + isbn, JSON.stringify(meta), 21600);
   return meta;
 }
 
@@ -434,8 +451,7 @@ function fetchJson_(url) {
   } catch (e) { return null; }
 }
 
-function sbn_(isbn) {
-  const d = fetchJson_('https://opac.sbn.it/opacmobilegw/search.json?isbn=' + isbn);
+function sbn_(d) {
   const recs = d && d.briefRecords;
   if (!recs || !recs.length) return null;
   const best = recs.filter(function (r) { return r.autorePrincipale && r.titolo; })[0] || recs[0];
@@ -463,8 +479,7 @@ function sbn_(isbn) {
   };
 }
 
-function openLibrary_(isbn) {
-  const d = fetchJson_('https://openlibrary.org/api/books?bibkeys=ISBN:' + isbn + '&format=json&jscmd=data');
+function openLibrary_(d, isbn) {
   const o = d && d['ISBN:' + isbn];
   if (!o || !o.title) return null;
   return {
@@ -475,9 +490,7 @@ function openLibrary_(isbn) {
   };
 }
 
-function googleBooks_(isbn) {
-  const key = PropertiesService.getScriptProperties().getProperty('GOOGLE_BOOKS_API_KEY');
-  const d = fetchJson_('https://www.googleapis.com/books/v1/volumes?q=isbn:' + isbn + (key ? '&key=' + encodeURIComponent(key) : ''));
+function googleBooks_(d, isbn) {
   const v = d && d.items && d.items[0] && d.items[0].volumeInfo;
   if (!v || !v.title) return null;
   const ids = (v.industryIdentifiers || []).map(function (x) { return isbn13_(x.identifier); });
@@ -488,56 +501,6 @@ function googleBooks_(isbn) {
     year: (String(v.publishedDate || '').match(/\d{4}/) || [''])[0], pages: v.pageCount || '', lang: langName_(v.language),
     cover: th ? String(th).replace('http://', 'https://').replace('&edge=curl', '') : '',
   };
-}
-
-function coverFor_(isbn, extra) {
-  const urls = ['https://covers.openlibrary.org/b/isbn/' + isbn + '-L.jpg?default=false'].concat(extra.filter(String));
-  const ten = isbn10_(isbn);
-  if (ten) urls.push('https://images-na.ssl-images-amazon.com/images/P/' + ten + '.01.LZZZZZZZ.jpg');
-  const google = 'https://books.google.com/books/content?vid=ISBN' + isbn + '&printsec=frontcover&img=1&zoom=1&fife=w600';
-  urls.push(google);
-  for (let i = 0; i < urls.length; i++) {
-    try {
-      const r = UrlFetchApp.fetch(urls[i], {muteHttpExceptions: true, followRedirects: true});
-      const type = String(r.getHeaders()['Content-Type'] || r.getHeaders()['content-type'] || '');
-      if (r.getResponseCode() !== 200 || type.indexOf('image') !== 0) continue;
-      const bytes = r.getContent();
-      if (bytes.length < 1500) continue; // Amazon risponde con una gif 1×1 quando non ha la copertina
-      if (urls[i] === google) {
-        // senza copertina Google manda il disegno "immagine non disponibile", più largo di una copertina vera
-        const size = imgSize_(bytes);
-        if (!size || size.h < size.w * 1.33) continue;
-      }
-      return urls[i];
-    } catch (e) { /* prova il successivo */ }
-  }
-  return '';
-}
-
-function imgSize_(b) {
-  const u = function (i) { return b[i] & 255; };
-  if (b.length > 24 && u(0) === 0x89 && u(1) === 0x50) return {w: u(16) * 16777216 + (u(17) << 16) + (u(18) << 8) + u(19), h: u(20) * 16777216 + (u(21) << 16) + (u(22) << 8) + u(23)};
-  if (b.length > 10 && u(0) === 0x47 && u(1) === 0x49) return {w: u(6) + (u(7) << 8), h: u(8) + (u(9) << 8)};
-  if (u(0) === 0xFF && u(1) === 0xD8) {
-    let i = 2;
-    while (i + 8 < b.length) {
-      if (u(i) !== 0xFF) { i++; continue; }
-      const m = u(i + 1);
-      if (m === 0xFF) { i++; continue; }
-      if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) return {h: (u(i + 5) << 8) + u(i + 6), w: (u(i + 7) << 8) + u(i + 8)};
-      if (m === 0x01 || (m >= 0xD0 && m <= 0xD9)) { i += 2; continue; }
-      i += 2 + (u(i + 2) << 8) + u(i + 3);
-    }
-  }
-  return null;
-}
-
-function isbn10_(isbn) {
-  if (!/^978\d{10}$/.test(isbn)) return '';
-  const c = isbn.slice(3, 12);
-  let s = 0; for (let i = 0; i < 9; i++) s += (10 - i) * +c[i];
-  const d = (11 - s % 11) % 11;
-  return c + (d === 10 ? 'X' : String(d));
 }
 
 /* ---------------- utilità ---------------- */

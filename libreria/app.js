@@ -118,23 +118,62 @@ function statusOf(b) {
 }
 
 /* ---------- server ---------- */
+async function fetchJSON(url, opt, ms) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
+  try { const r = await fetch(url, {...opt, signal: ctl.signal}); const j = await r.json(); if (j.error) throw new Error(j.error); return j; }
+  catch (e) { if (e.name === 'AbortError') throw new Error('Il foglio non risponde: riprova tra poco'); throw e; }
+  finally { clearTimeout(t); }
+}
 const api = {
-  async load() {
-    if (S.demo) return demo.load();
-    const r = await fetch(`${S.cfg.u}?action=data&token=${encodeURIComponent(S.cfg.t)}`, {cache: 'no-store'});
-    const j = await r.json(); if (j.error) throw new Error(j.error); return j;
-  },
-  async lookup(isbn) {
-    if (S.demo) return demo.lookup(isbn);
-    const r = await fetch(`${S.cfg.u}?action=lookup&isbn=${isbn}&token=${encodeURIComponent(S.cfg.t)}`, {cache: 'no-store'});
-    const j = await r.json(); if (j.error) throw new Error(j.error); return j.result;
-  },
-  async call(action, payload) {
-    if (S.demo) return demo.call(action, payload);
-    const r = await fetch(S.cfg.u, {method: 'POST', headers: {'Content-Type': 'text/plain;charset=utf-8'}, body: JSON.stringify({action, token: S.cfg.t, ...payload})});
-    const j = await r.json(); if (j.error) throw new Error(j.error); return j;
-  },
+  load: () => S.demo ? demo.load() : fetchJSON(`${S.cfg.u}?action=data&token=${encodeURIComponent(S.cfg.t)}`, {cache: 'no-store'}, 45000),
+  lookup: isbn => S.demo ? demo.lookup(isbn) : fetchJSON(`${S.cfg.u}?action=lookup&isbn=${isbn}&token=${encodeURIComponent(S.cfg.t)}`, {cache: 'no-store'}, 30000).then(j => j.result),
+  call: (action, payload) => S.demo ? demo.call(action, payload) : fetchJSON(S.cfg.u, {method: 'POST', headers: {'Content-Type': 'text/plain;charset=utf-8'}, body: JSON.stringify({action, token: S.cfg.t, ...payload})}, 60000),
 };
+
+/* copertine: le prova il browser, con un tempo massimo, così un sito lento non blocca niente */
+function isbn10(i) { if (!/^978\d{10}$/.test(i || '')) return ''; const c = i.slice(3, 12); let s = 0; for (let k = 0; k < 9; k++) s += (10 - k) * +c[k]; const d = (11 - s % 11) % 11; return c + (d === 10 ? 'X' : d); }
+function probe(url, ms = 8000) {
+  return new Promise(res => {
+    const im = new Image(), t = setTimeout(() => { im.src = ''; res(null); }, ms);
+    im.referrerPolicy = 'no-referrer';
+    im.onload = () => { clearTimeout(t); res({w: im.naturalWidth, h: im.naturalHeight}); };
+    im.onerror = () => { clearTimeout(t); res(null); };
+    im.src = url;
+  });
+}
+const coverMemo = new Map();
+function findCover(isbn) {
+  if (!isbn || S.demo) return Promise.resolve('');
+  if (coverMemo.has(isbn)) return coverMemo.get(isbn);
+  const ten = isbn10(isbn), google = `https://books.google.com/books/content?vid=ISBN${isbn}&printsec=frontcover&img=1&zoom=1&fife=w600`;
+  const urls = [`https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`, ten && `https://images-na.ssl-images-amazon.com/images/P/${ten}.01.LZZZZZZZ.jpg`, google].filter(Boolean);
+  const p = Promise.all(urls.map(u => probe(u))).then(rs => {
+    for (let i = 0; i < urls.length; i++) {
+      const r = rs[i];
+      if (!r || r.w < 50 || r.h < 70) continue; // Amazon risponde con un'immagine 1×1 quando non ha la copertina
+      if (urls[i] === google && r.h < r.w * 1.33) continue; // segnaposto "immagine non disponibile" di Google
+      return urls[i];
+    }
+    return '';
+  });
+  coverMemo.set(isbn, p); return p;
+}
+async function fillCover(b) {
+  if (!b || b.cover || !b.isbn || S.demo || S.offline) return;
+  const url = await findCover(b.isbn); if (!url) return;
+  try { const r = await api.call('updateBook', {id: b.id, patch: {cover: url}}); mergeBook(r.book); saveCache(); renderAll(); refreshDetail(); } catch {}
+}
+let filling = false;
+async function fillMissingCovers() {
+  if (filling || S.demo || S.offline) return; filling = true;
+  const tried = new Set(LS.get('lib.coverTried', []));
+  const todo = S.books.filter(b => b.isbn && !b.cover && !tried.has(b.isbn)).slice(0, 40);
+  for (let i = 0; i < todo.length; i += 3) {
+    await Promise.all(todo.slice(i, i + 3).map(b => { tried.add(b.isbn); return fillCover(b); }));
+    LS.set('lib.coverTried', [...tried].slice(-800));
+  }
+  filling = false;
+}
 async function act(action, payload, okMsg) {
   try {
     const r = await api.call(action, payload);
@@ -153,7 +192,7 @@ async function act(action, payload, okMsg) {
   }
 }
 async function refresh(quiet) {
-  try { setData(await api.load()); S.loaded = true; S.offline = false; S.lastLoad = Date.now(); saveCache(); renderAll(); refreshDetail(); }
+  try { setData(await api.load()); S.loaded = true; S.offline = false; S.lastLoad = Date.now(); saveCache(); renderAll(); refreshDetail(); setTimeout(fillMissingCovers, 1500); }
   catch (e) { console.warn(e); S.offline = true; S.loaded = true; renderAll(); if (!quiet) toast(e.message && !/fetch/i.test(e.message) ? e.message : 'Non riesco a raggiungere il foglio', 4200); }
 }
 
@@ -609,14 +648,16 @@ async function findIsbn(isbn) {
   const shelf = $('#addShelfSel')?.value ?? S.addShelf; S.addShelf = shelf; LS.set('lib.addShelf', shelf); stopDictation();
   const dup = S.books.filter(b => b.isbn === isbn);
   setModal({title: 'Aggiungi libri', right: null, body: `<div class="work">${ICON.spin}<p>Cerco ${isbn} nei cataloghi…</p></div>`});
-  let meta = null;
-  try { meta = await api.lookup(isbn); } catch (e) { console.warn(e); }
-  openReview({...(meta || {}), isbn, shelf}, meta ? 'found' : 'notfound', dup);
+  let meta = null, failed = '';
+  const cover = findCover(isbn);
+  try { meta = await api.lookup(isbn); } catch (e) { console.warn(e); failed = e.message; }
+  if (meta && !meta.cover) meta.cover = await cover;
+  openReview({...(meta || {}), isbn, shelf}, meta ? 'found' : failed ? 'failed' : 'notfound', dup);
 }
 function openReview(base, how, dup) {
   base = {title: '', author: '', shelf: S.addShelf, ...base};
   const dupHtml = dup?.length ? `<p class="gh">Già in libreria</p><div class="group">${dup.map(b => `<div class="row plain"><span>${esc(b.shelf || 'Senza scaffale')}</span><span class="rv">${plural(b.copies, 'copia', 'copie')}</span></div>`).join('')}</div><p class="foot">Aggiungendolo di nuovo nello stesso scaffale ne conto una copia in più.</p>` : '';
-  const note = how === 'found' ? '<p class="foot" style="margin-top:0">Dati trovati nei cataloghi (SBN, Open Library). Controllali prima di aggiungere.</p>' : how === 'notfound' ? '<p class="foot" style="margin-top:0">Questo ISBN non è nei cataloghi: completa i dati a mano.</p>' : '';
+  const note = how === 'found' ? '<p class="foot" style="margin-top:0">Dati trovati nei cataloghi (SBN, Open Library). Controllali prima di aggiungere.</p>' : how === 'notfound' ? '<p class="foot" style="margin-top:0">Questo ISBN non è nei cataloghi: completa i dati a mano.</p>' : how === 'failed' ? '<p class="foot" style="margin-top:0">I cataloghi non rispondono adesso: puoi completare i dati a mano o tornare indietro e riprovare.</p>' : '';
   openModal({title: how ? 'Nuovo libro' : 'Inserisci a mano', left: {label: 'Indietro', fn: () => openAdd()}, right: {label: 'Aggiungi', strong: true, fn: () => $('#revF').requestSubmit()},
     body: `${dupHtml}${note}<form id="revF">${formHTML(base, true)}<p class="ferr" id="revErr" hidden></p><button class="bt fill wide">Aggiungi alla libreria</button></form>`});
   const f = $('#revF'); bindShelfSelect(f); liveCover(f, base);
@@ -626,7 +667,7 @@ function openReview(base, how, dup) {
     if (v.shelf === '__new') v.shelf = '';
     S.addShelf = v.shelf; LS.set('lib.addShelf', v.shelf);
     $$('#mRight, #revF .bt').forEach(x => x.disabled = true);
-    try { const r = await act('addBook', {book: {...v, subjects: v.subjects}}, null); toast(r.bumped ? `Una copia in più di «${v.title}»` : `«${v.title}» aggiunto`); openAdd(); }
+    try { const r = await act('addBook', {book: {...v, subjects: v.subjects}}, null); toast(r.bumped ? `Una copia in più di «${v.title}»` : `«${v.title}» aggiunto`); openAdd(); fillCover(S.byId.get(r.book.id)); }
     catch { $$('#mRight, #revF .bt').forEach(x => x.disabled = false); }
   };
 }
@@ -765,7 +806,7 @@ async function onScan(isbn) {
   const row = logScan({k: '', title: `Cerco ${isbn}…`, sub: S.addShelf ? `in ${S.addShelf}` : ''});
   try {
     const r = await api.call('scanIsbn', {isbn, shelf: S.addShelf});
-    if (r.status === 'added') { mergeBook(r.book); saveCache(); row.replaceWith(logScan({k: 'ok', b: S.byId.get(r.book.id), title: r.book.title, sub: `Aggiunto${S.addShelf ? ' in ' + S.addShelf : ''}`})); }
+    if (r.status === 'added') { mergeBook(r.book); saveCache(); row.replaceWith(logScan({k: 'ok', b: S.byId.get(r.book.id), title: r.book.title, sub: `Aggiunto${S.addShelf ? ' in ' + S.addShelf : ''}`})); fillCover(S.byId.get(r.book.id)); }
     else if (r.status === 'duplicate') { row.remove(); r.books.forEach(mergeBook); showDup(isbn, S.books.filter(b => b.isbn === isbn)); }
     else { row.replaceWith(logScan({k: 'nf', title: `ISBN ${isbn} non trovato`, sub: 'Non è nei cataloghi', btn: 'Completa', fn: () => { closeScanner(); openAdd(); openReview({isbn, shelf: S.addShelf}, 'notfound'); }})); beep(false); }
   } catch (e) { row.replaceWith(logScan({k: 'nf', title: `Errore con ${isbn}`, sub: e.message || 'Riprova', btn: 'Riprova', fn: () => { SC.last = ''; onScan(isbn); }})); }
