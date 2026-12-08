@@ -756,6 +756,9 @@ async function openScanner() {
   try {
     SC.stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: 'environment'}, width: {ideal: 1280}, height: {ideal: 720}}, audio: false});
     if (!SC.on) return stopStream();
+    // la fotocamera frontale (quella del computer) si mostra a specchio, come FaceTime; quella posteriore del telefono no
+    const facing = SC.stream.getVideoTracks()[0]?.getSettings?.().facingMode;
+    video.classList.toggle('mirror', facing !== 'environment');
     video.srcObject = SC.stream; await video.play();
   } catch (e) { console.warn(e); return scanError(e?.name === 'NotAllowedError' ? 'Permesso fotocamera negato: abilitalo nelle impostazioni del browser, oppure usa «Foto».' : 'Fotocamera non disponibile: usa «Foto» o scrivi l\'ISBN.'); }
   try { SC.det = await makeDetector(false); } catch { return scanError('Non riesco a caricare il lettore di codici a barre: controlla la connessione.'); }
